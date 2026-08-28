@@ -6,7 +6,7 @@ import { basename, dirname, join } from "node:path";
 
 const execFileAsync = promisify(execFile);
 
-export type MuxBackend = "cmux" | "tmux" | "zellij" | "wezterm";
+export type MuxBackend = "cmux" | "herdr" | "tmux" | "zellij" | "wezterm";
 
 const commandAvailability = new Map<string, boolean>();
 
@@ -43,7 +43,9 @@ function hasCommand(command: string): boolean {
 
 function muxPreference(): MuxBackend | null {
   const pref = (process.env.PI_SUBAGENT_MUX ?? "").trim().toLowerCase();
-  if (pref === "cmux" || pref === "tmux" || pref === "zellij" || pref === "wezterm") return pref;
+  if (pref === "cmux" || pref === "herdr" || pref === "tmux" || pref === "zellij" || pref === "wezterm") {
+    return pref;
+  }
   return null;
 }
 
@@ -63,6 +65,18 @@ function isWezTermRuntimeAvailable(): boolean {
   return !!process.env.WEZTERM_UNIX_SOCKET && hasCommand("wezterm");
 }
 
+/**
+ * Herdr sets HERDR_ENV=1 (plus HERDR_PANE_ID / HERDR_SOCKET_PATH) for every
+ * process it launches inside a pane. Any of them is a reliable signal that we
+ * are running inside herdr.
+ */
+function isHerdrRuntimeAvailable(): boolean {
+  return (
+    !!(process.env.HERDR_ENV || process.env.HERDR_PANE_ID || process.env.HERDR_SOCKET_PATH) &&
+    hasCommand("herdr")
+  );
+}
+
 export function isCmuxAvailable(): boolean {
   return isCmuxRuntimeAvailable();
 }
@@ -79,14 +93,23 @@ export function isWezTermAvailable(): boolean {
   return isWezTermRuntimeAvailable();
 }
 
+export function isHerdrAvailable(): boolean {
+  return isHerdrRuntimeAvailable();
+}
+
 export function getMuxBackend(): MuxBackend | null {
   const pref = muxPreference();
   if (pref === "cmux") return isCmuxRuntimeAvailable() ? "cmux" : null;
+  if (pref === "herdr") return isHerdrRuntimeAvailable() ? "herdr" : null;
   if (pref === "tmux") return isTmuxRuntimeAvailable() ? "tmux" : null;
   if (pref === "zellij") return isZellijRuntimeAvailable() ? "zellij" : null;
   if (pref === "wezterm") return isWezTermRuntimeAvailable() ? "wezterm" : null;
 
+  // Herdr ranks above tmux/zellij: when herdr itself is nested inside another
+  // multiplexer, HERDR_ENV is only set for processes in herdr panes, so the
+  // panes pi lives in are owned by herdr and splits must happen there.
   if (isCmuxRuntimeAvailable()) return "cmux";
+  if (isHerdrRuntimeAvailable()) return "herdr";
   if (isTmuxRuntimeAvailable()) return "tmux";
   if (isZellijRuntimeAvailable()) return "zellij";
   if (isWezTermRuntimeAvailable()) return "wezterm";
@@ -102,6 +125,9 @@ export function muxSetupHint(): string {
   if (pref === "cmux") {
     return "Start pi inside cmux (`cmux pi`).";
   }
+  if (pref === "herdr") {
+    return "Start pi inside herdr (`herdr`, then run `pi`).";
+  }
   if (pref === "tmux") {
     return "Start pi inside tmux (`tmux new -A -s pi 'pi'`).";
   }
@@ -111,7 +137,7 @@ export function muxSetupHint(): string {
   if (pref === "wezterm") {
     return "Start pi inside WezTerm.";
   }
-  return "Start pi inside cmux (`cmux pi`), tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), or WezTerm.";
+  return "Start pi inside herdr (`herdr`, then run `pi`), cmux (`cmux pi`), tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), or WezTerm.";
 }
 
 function requireMuxBackend(): MuxBackend {
@@ -201,6 +227,155 @@ async function zellijActionAsync(args: string[], surface?: string): Promise<stri
 
 /** Tracked subagent pane for cmux — reused across subagent launches. */
 let cmuxSubagentPane: string | null = null;
+
+// ── Herdr helpers ──
+
+/**
+ * Herdr pane ids look like `w6:p9` (workspace-scoped). We use the raw id as
+ * the surface identifier — it is unambiguous and accepted by every
+ * `herdr pane <subcommand>` call.
+ */
+export function herdrRunSync(args: string[]): string {
+  return execFileSync("herdr", args, { encoding: "utf8" });
+}
+
+/**
+ * Extract the created pane id from `herdr pane split` JSON output.
+ * Shape: {"id":"cli:pane:split","result":{"pane":{"pane_id":"w6:p6",...},"type":"pane_info"}}
+ * Exported for unit tests.
+ */
+export function parseHerdrSplitResult(output: string, context: string): string {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(output);
+  } catch {
+    throw new Error(`Unexpected herdr ${context} output: ${output.slice(0, 200) || "(empty)"}`);
+  }
+  const paneId = parsed?.result?.pane?.pane_id;
+  if (typeof paneId !== "string" || !/^[\w-]+:[\w-]+$/.test(paneId)) {
+    throw new Error(`Unexpected herdr ${context} output (no pane_id): ${output.slice(0, 200)}`);
+  }
+  return paneId;
+}
+
+function renameHerdrPane(paneId: string, name: string): void {
+  try {
+    herdrRunSync(["pane", "rename", paneId, name]);
+  } catch {
+    // Optional — pane label is cosmetic.
+  }
+}
+
+// Pi subagents need usable space. When a herdr split would leave either side
+// too narrow/short, fall back to a dedicated tab (same strategy as zellij).
+const DEFAULT_HERDR_SUBAGENT_MIN_COLUMNS = 50;
+const DEFAULT_HERDR_SUBAGENT_MIN_ROWS = 10;
+
+/**
+ * Extract the created pane id from `herdr tab create` JSON output.
+ * Shape: {"id":"cli:tab:create","result":{"root_pane":{"pane_id":"w6:p1H",...},"tab":{...}},"type":"tab_created"}
+ * Exported for unit tests.
+ */
+export function parseHerdrTabCreateResult(output: string, context: string): string {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(output);
+  } catch {
+    throw new Error(`Unexpected herdr ${context} output: ${output.slice(0, 200) || "(empty)"}`);
+  }
+  const paneId = parsed?.result?.root_pane?.pane_id;
+  if (typeof paneId !== "string" || !/^[\w-]+:[\w-]+$/.test(paneId)) {
+    throw new Error(
+      `Unexpected herdr ${context} output (no root_pane.pane_id): ${output.slice(0, 200)}`,
+    );
+  }
+  return paneId;
+}
+
+/** Read the anchor pane's rect from its tab layout (null if unavailable). */
+function herdrAnchorRect(
+  anchor: string | undefined,
+): { width: number; height: number } | null {
+  try {
+    const args = anchor
+      ? ["pane", "layout", "--pane", anchor]
+      : ["pane", "layout", "--current"];
+    const layout = JSON.parse(herdrRunSync(args))?.result?.layout;
+    const id = anchor ?? layout?.focused_pane_id;
+    const pane = (layout?.panes ?? []).find(
+      (candidate: any) => candidate?.pane_id === id,
+    );
+    const rect = pane?.rect;
+    if (typeof rect?.width !== "number" || typeof rect?.height !== "number") return null;
+    return { width: rect.width, height: rect.height };
+  } catch {
+    return null;
+  }
+}
+
+/** Create a dedicated herdr tab for a subagent (used when splits get too small). */
+function createHerdrTabSurface(name: string): string {
+  const output = herdrRunSync([
+    "tab",
+    "create",
+    "--label",
+    name,
+    "--cwd",
+    process.cwd(),
+    "--no-focus",
+  ]);
+  return parseHerdrTabCreateResult(output, "tab create");
+}
+
+/**
+ * Create a split pane in herdr.
+ *
+ * Herdr only splits right/down. For left/up we split the opposite way and
+ * then swap the new pane with its neighbor so it lands on the requested side.
+ * When the anchor is too small to halve comfortably, a dedicated tab is
+ * created instead so panes never get unreadably narrow (zellij-style).
+ * Splits never steal keyboard focus (--no-focus), matching cmux/tmux behavior.
+ */
+function createHerdrSplitSurface(
+  name: string,
+  direction: "left" | "right" | "up" | "down",
+  fromSurface?: string,
+): string {
+  const anchor = fromSurface ?? process.env.HERDR_PANE_ID;
+
+  const horizontal = direction === "left" || direction === "right";
+  const minSize = horizontal
+    ? envPositiveInteger("PI_SUBAGENT_HERDR_MIN_COLUMNS", DEFAULT_HERDR_SUBAGENT_MIN_COLUMNS)
+    : envPositiveInteger("PI_SUBAGENT_HERDR_MIN_ROWS", DEFAULT_HERDR_SUBAGENT_MIN_ROWS);
+  const rect = herdrAnchorRect(anchor);
+  const available = rect ? (horizontal ? rect.width : rect.height) : null;
+  if (available !== null && Math.floor(available / 2) < minSize) {
+    return createHerdrTabSurface(name);
+  }
+
+  const splitDirection = horizontal ? "right" : "down";
+  const args = ["pane", "split", "--direction", splitDirection, "--no-focus"];
+  if (anchor) {
+    args.push("--pane", anchor);
+  } else {
+    args.push("--current");
+  }
+
+  const output = herdrRunSync(args);
+  const paneId = parseHerdrSplitResult(output, "pane split");
+
+  if (direction === "left" || direction === "up") {
+    const opposite = direction === "left" ? "left" : "up";
+    try {
+      herdrRunSync(["pane", "swap", "--pane", paneId, "--direction", opposite]);
+    } catch {
+      // Optional layout polish — the pane exists and is addressable either way.
+    }
+  }
+
+  renameHerdrPane(paneId, name);
+  return paneId;
+}
 
 // Mirrors Zellij 0.44.x tab minimums, used to predict which pane Zellij itself
 // will choose for a directionless split.
@@ -747,9 +922,11 @@ function createCmuxSplitSurface(
  * For cmux: the first call creates a right-split pane; subsequent calls add
  * tabs to that same pane (avoiding ever-narrower splits).
  * For zellij: chooses a tab-aware tiled or stacked placement.
+ * For herdr: splits right from the parent pi's pane (focus stays put).
  * For tmux/wezterm: falls back to split behavior.
  *
- * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm).
+ * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij,
+ * `42` in wezterm, `w6:p9` in herdr).
  */
 export function createSurface(name: string): string {
   const backend = getMuxBackend();
@@ -776,8 +953,11 @@ export function createSurface(name: string): string {
     return createZellijSurface(name);
   }
 
-  // On tmux, target the parent pi's pane so splits follow the agent, not the user's focus.
-  // See https://github.com/HazAT/pi-interactive-subagents/issues/12
+  // On herdr and tmux, target the parent pi's pane so splits follow the agent,
+  // not the user's focus. See https://github.com/HazAT/pi-interactive-subagents/issues/12
+  if (backend === "herdr") {
+    return createHerdrSplitSurface(name, "right", process.env.HERDR_PANE_ID);
+  }
   const fromSurface = backend === "tmux" ? process.env.TMUX_PANE : undefined;
   return createSurfaceSplit(name, "right", fromSurface);
 }
@@ -810,7 +990,8 @@ function createSurfaceInPane(name: string, pane: string): string {
 
 /**
  * Create a new split in the given direction from an optional source pane.
- * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm).
+ * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij,
+ * `42` in wezterm, `w6:p9` in herdr).
  */
 export function createSurfaceSplit(
   name: string,
@@ -821,6 +1002,10 @@ export function createSurfaceSplit(
 
   if (backend === "cmux") {
     return createCmuxSplitSurface(name, direction, fromSurface).surface;
+  }
+
+  if (backend === "herdr") {
+    return createHerdrSplitSurface(name, direction, fromSurface);
   }
 
   if (backend === "tmux") {
@@ -919,6 +1104,17 @@ export function renameCurrentTab(title: string): void {
     return;
   }
 
+  if (backend === "herdr") {
+    // Rename the agent's own pane label, not the tab. Renaming the tab would
+    // clobber the user's tab title whenever a subagent starts or /plan runs
+    // (same rationale as the zellij backend, see #21). Pane labels are
+    // display-only metadata in herdr.
+    const paneId = process.env.HERDR_PANE_ID;
+    if (!paneId) throw new Error("HERDR_PANE_ID not set");
+    herdrRunSync(["pane", "rename", paneId, title]);
+    return;
+  }
+
   if (backend === "tmux") {
     if (process.env.PI_SUBAGENT_RENAME_TMUX_WINDOW !== "1") {
       return;
@@ -962,6 +1158,13 @@ export function renameWorkspace(title: string): void {
     execSync(`cmux workspace-action --action rename --title ${shellEscape(title)}`, {
       encoding: "utf8",
     });
+    return;
+  }
+
+  if (backend === "herdr") {
+    // Skip workspace rename: renaming the whole herdr workspace is too invasive
+    // for a plan session (it would clobber the user's workspace label across
+    // every tab). The pane label set by renameCurrentTab is sufficient.
     return;
   }
 
@@ -1018,6 +1221,12 @@ export function sendCommand(surface: string, command: string): void {
     return;
   }
 
+  if (backend === "herdr") {
+    // `pane run` sends the text plus an Enter keypress in one call.
+    execFileSync("herdr", ["pane", "run", surface, command], { encoding: "utf8" });
+    return;
+  }
+
   if (backend === "tmux") {
     execFileSync("tmux", ["send-keys", "-t", surface, "-l", command], { encoding: "utf8" });
     execFileSync("tmux", ["send-keys", "-t", surface, "Enter"], { encoding: "utf8" });
@@ -1045,6 +1254,11 @@ export function sendEscape(surface: string): void {
 
   if (backend === "cmux") {
     execFileSync("cmux", ["send", "--surface", surface, "\u001b"], { encoding: "utf8" });
+    return;
+  }
+
+  if (backend === "herdr") {
+    execFileSync("herdr", ["pane", "send-keys", surface, "esc"], { encoding: "utf8" });
     return;
   }
 
@@ -1113,6 +1327,15 @@ export function readScreen(surface: string, lines = 50): string {
     });
   }
 
+  if (backend === "herdr") {
+    return tailLines(
+      execFileSync("herdr", ["pane", "read", surface, "--source", "recent"], {
+        encoding: "utf8",
+      }),
+      lines,
+    );
+  }
+
   if (backend === "tmux") {
     return execFileSync(
       "tmux",
@@ -1159,6 +1382,17 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
     return stdout;
   }
 
+  if (backend === "herdr") {
+    // NB: `--source recent --lines N` is broken in herdr (returns empty output),
+    // so read the full recent scrollback and tail it here.
+    const { stdout } = await execFileAsync(
+      "herdr",
+      ["pane", "read", surface, "--source", "recent"],
+      { encoding: "utf8" },
+    );
+    return tailLines(stdout, lines);
+  }
+
   if (backend === "tmux") {
     const { stdout } = await execFileAsync(
       "tmux",
@@ -1197,6 +1431,11 @@ export function closeSurface(surface: string): void {
     execSync(`cmux close-surface --surface ${shellEscape(surface)}`, {
       encoding: "utf8",
     });
+    return;
+  }
+
+  if (backend === "herdr") {
+    execFileSync("herdr", ["pane", "close", surface], { encoding: "utf8" });
     return;
   }
 

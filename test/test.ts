@@ -20,12 +20,15 @@ import {
 import {
   shellEscape,
   isCmuxAvailable,
+  isHerdrAvailable,
   isWezTermAvailable,
   parseCmuxFocusedSnapshot,
   parseCmuxFocusedSnapshotFromJson,
   parseCmuxJson,
   parseCmuxPaneRefForSurface,
   parseCmuxPaneRefForSurfaceFromJson,
+  parseHerdrSplitResult,
+  parseHerdrTabCreateResult,
   canSplitZellijPane,
   predictZellijSplitDirection,
   selectZellijPlacement,
@@ -2366,6 +2369,67 @@ describe("cmux.ts", () => {
       // Can't easily mock env in node:test, just verify it returns a boolean
       const result = isCmuxAvailable();
       assert.equal(typeof result, "boolean");
+    });
+  });
+
+  describe("isHerdrAvailable", () => {
+    it("returns boolean based on HERDR_ENV/HERDR_PANE_ID", () => {
+      const result = isHerdrAvailable();
+      assert.equal(typeof result, "boolean");
+    });
+  });
+
+  describe("parseHerdrSplitResult", () => {
+    it("extracts the pane id from herdr pane split output", () => {
+      const output = JSON.stringify({
+        id: "cli:pane:split",
+        result: {
+          pane: {
+            pane_id: "w6:p6",
+            tab_id: "w6:t1",
+            workspace_id: "w6",
+            focused: false,
+          },
+          type: "pane_info",
+        },
+      });
+      assert.equal(parseHerdrSplitResult(output, "pane split"), "w6:p6");
+    });
+
+    it("throws on non-JSON output", () => {
+      assert.throws(() => parseHerdrSplitResult("not json", "pane split"), /Unexpected herdr/);
+    });
+
+    it("throws when pane_id is missing", () => {
+      assert.throws(
+        () => parseHerdrSplitResult(JSON.stringify({ result: { pane: {} } }), "pane split"),
+        /no pane_id/,
+      );
+    });
+  });
+
+  describe("parseHerdrTabCreateResult", () => {
+    it("extracts the root pane id from herdr tab create output", () => {
+      const output = JSON.stringify({
+        id: "cli:tab:create",
+        result: {
+          root_pane: { pane_id: "w6:p1H", tab_id: "w6:t7", focused: false },
+          tab: { tab_id: "w6:t7", label: "scout", pane_count: 1 },
+        },
+        type: "tab_created",
+      });
+      assert.equal(parseHerdrTabCreateResult(output, "tab create"), "w6:p1H");
+    });
+
+    it("throws on non-JSON output", () => {
+      assert.throws(() => parseHerdrTabCreateResult("boom", "tab create"), /Unexpected herdr/);
+    });
+
+    it("throws when root_pane.pane_id is missing", () => {
+      assert.throws(
+        () => parseHerdrTabCreateResult(JSON.stringify({ result: {} }), "tab create"),
+        /no root_pane\.pane_id/,
+      );
     });
   });
 

@@ -7,6 +7,7 @@
  *
  * Run inside a supported multiplexer:
  *   cmux bash -c 'npm run test:integration'
+ *   herdr  # then run: npm run test:integration
  *   tmux new 'npm run test:integration'
  *   zellij --session pi  # then run: npm run test:integration
  */

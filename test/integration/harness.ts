@@ -2,7 +2,7 @@
  * Integration test harness for pi-interactive-subagents.
  *
  * Provides utilities to:
- * - Detect available mux backends (cmux, tmux, zellij)
+ * - Detect available mux backends (cmux, herdr, tmux, zellij)
  * - Create isolated test environments with test agent definitions
  * - Start real pi sessions in mux surfaces
  * - Poll for file creation and screen output
@@ -89,7 +89,7 @@ export function getAvailableBackends(): MuxBackend[] {
   const backends: MuxBackend[] = [];
   const orig = process.env.PI_SUBAGENT_MUX;
 
-  for (const backend of ["cmux", "tmux", "zellij"] as MuxBackend[]) {
+  for (const backend of ["cmux", "herdr", "tmux", "zellij"] as MuxBackend[]) {
     process.env.PI_SUBAGENT_MUX = backend;
     try {
       if (getMuxBackend() === backend) backends.push(backend);
@@ -121,6 +121,34 @@ export function focusSurface(backend: MuxBackend, surface: string): void {
     return;
   }
 
+  if (backend === "herdr") {
+    // Herdr focuses panes by direction only, so focus the pane's tab first,
+    // then step from the tab's focused pane toward the target using layout rects.
+    const info = JSON.parse(execFileSync("herdr", ["pane", "get", surface], { encoding: "utf8" }));
+    const tabId = info?.result?.pane?.tab_id;
+    if (typeof tabId === "string") {
+      execFileSync("herdr", ["tab", "focus", tabId], { encoding: "utf8" });
+    }
+
+    const layoutRaw = execFileSync("herdr", ["pane", "layout", "--pane", surface], {
+      encoding: "utf8",
+    });
+    const layout = JSON.parse(layoutRaw)?.result?.layout;
+    const panes: Array<{ pane_id: string; focused?: boolean; rect: { x: number; y: number; width: number; height: number } }> =
+      layout?.panes ?? [];
+    const target = panes.find((pane) => pane.pane_id === surface);
+    const source = panes.find((pane) => pane.focused);
+    if (!target || !source || source.pane_id === surface) return;
+
+    const direction = herdrDirectionBetween(source.rect, target.rect);
+    if (direction) {
+      execFileSync("herdr", ["pane", "focus", "--pane", source.pane_id, "--direction", direction], {
+        encoding: "utf8",
+      });
+    }
+    return;
+  }
+
   if (backend === "tmux") {
     execFileSync("tmux", ["select-pane", "-t", surface], { encoding: "utf8" });
     return;
@@ -129,10 +157,35 @@ export function focusSurface(backend: MuxBackend, surface: string): void {
   throw new Error(`Focus helpers are not implemented for ${backend}`);
 }
 
+/** Compute the compass direction from rect A to adjacent rect B (null if not adjacent). */
+function herdrDirectionBetween(
+  a: { x: number; y: number; width: number; height: number },
+  b: { x: number; y: number; width: number; height: number },
+): "left" | "right" | "up" | "down" | null {
+  if (b.x >= a.x + a.width) return "right";
+  if (b.x + b.width <= a.x) return "left";
+  if (b.y >= a.y + a.height) return "down";
+  if (b.y + b.height <= a.y) return "up";
+  return null;
+}
+
 export function getFocusedSurface(backend: MuxBackend): string | null {
   if (backend === "cmux") {
     const info = execFileSync("cmux", ["identify", "--json"], { encoding: "utf8" });
     return parseCmuxFocusedSnapshotFromJson(info)?.surfaceRef ?? null;
+  }
+
+  if (backend === "herdr") {
+    try {
+      // `herdr pane current` reports the *calling client's* pane. The pane with
+      // focused:true in `pane list` is the workspace-wide focus truth.
+      const raw = execFileSync("herdr", ["pane", "list"], { encoding: "utf8" });
+      const panes: Array<{ pane_id: string; focused?: boolean }> =
+        JSON.parse(raw)?.result?.panes ?? [];
+      return panes.find((pane) => pane.focused)?.pane_id ?? null;
+    } catch {
+      return null;
+    }
   }
 
   if (backend === "tmux") {
@@ -156,6 +209,7 @@ export function getSurfacePane(backend: MuxBackend, surface: string): string | n
     return parseCmuxPaneRefForSurfaceFromJson(info, surface);
   }
 
+  if (backend === "herdr") return surface;
   if (backend === "tmux") return surface;
 
   throw new Error(`Pane lookup is not implemented for ${backend}`);
